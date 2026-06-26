@@ -1,0 +1,221 @@
+# Snakemake workflow: monolithic VGP 577-way MAF -> int8 Hive-partitioned parquet.
+#
+# Input is a single, bgzipped, .tai-indexed, single-copy MAF referenced on hg38.
+# Each chromosome is pulled directly from the index with `taffy view -r`. Per
+# chromosome: extract -> tree-sort + pad -> int8 encode to parquet (and Zarr).
+
+import os
+from datetime import datetime
+
+
+configfile: "config/config.yaml"
+
+
+MAF = config["maf"]
+TREE = config["tree"]
+REF = config["reference_genome"]
+CHROMS = config["chromosomes"]
+RES = config["results_dir"].rstrip("/")
+PARQUET = config["parquet"]
+ZARR = config["zarr"]
+
+# Sequence-encoding LUT from config, passed to both encoders so the parquet and Zarr
+# matrices share one table. The codes dict preserves YAML order; serialise it to the
+# "CHAR=CODE,..." spec the scripts parse.
+ENC = config["encoding"]
+ENC_CODES = ",".join(f"{ch}={code}" for ch, code in ENC["codes"].items())
+ENC_UNKNOWN = ENC["unknown"]
+ENC_SOFTMASK_FLAG = "" if ENC.get("softmask_insensitive", True) else "--no-softmask"
+
+# Per-run log root, sibling to results/. Each invocation's logs land in their own
+# `logs/<timestamp>/` subdir (ISO-8601 seconds, as `date --iso=seconds`) so runs
+# never sit side-by-side. Generated once when this Snakefile is evaluated; override
+# via `--config run_id=...` or the RUN_ID env var to share one id across jobs that
+# re-evaluate the Snakefile (e.g. under the SLURM executor).
+RUN_ID = (
+    config.get("run_id")
+    or os.environ.get("RUN_ID")
+    or datetime.now().astimezone().isoformat(timespec="seconds")
+)
+LOGS = f"logs/{RUN_ID}"
+
+# The script paths are relative to this Snakefile's directory.
+SORT_SCRIPT = os.path.join(workflow.basedir, "scripts", "tree_to_sort_file.py")
+PARQUET_SCRIPT = os.path.join(workflow.basedir, "scripts", "alignment_to_parquet.py")
+ZARR_SCRIPT = os.path.join(workflow.basedir, "scripts", "zarr_build.py")
+
+
+wildcard_constraints:
+    chrom=r"chr[0-9XY]+",
+
+
+rule all:
+    input:
+        expand(f"{RES}/parquet/ref_contig={{chrom}}/part-0.parquet", chrom=CHROMS),
+        f"{RES}/flags/zarr_consolidated.done",
+
+
+rule sort_file:
+    """Tree -> taffy sort/pad file, leaves ordered by distance from the reference."""
+    input:
+        tree=TREE,
+    output:
+        sort=f"{RES}/sort.txt",
+    params:
+        script=SORT_SCRIPT,
+        reference=REF,
+    log:
+        f"{LOGS}/sort_file.log",
+    shell:
+        "uv run python {params.script} "
+        "--tree {input.tree} --reference {params.reference} --out {output.sort} 2> {log}"
+
+
+rule ref_contig_lengths:
+    """List reference contig lengths from the MAF index (REFSEQ<TAB>length)."""
+    input:
+        maf=MAF,
+        tai=f"{MAF}.tai",
+    output:
+        contigs=f"{RES}/ref_contigs.tsv",
+    log:
+        f"{LOGS}/ref_contig_lengths.log",
+    shell:
+        "taffy stats -i {input.maf} -s --logLevel info 2> {log} | sort > {output.contigs}"
+
+
+rule sorted_taf:
+    """Extract one chromosome, sort to tree order, pad missing species; RLE+bgzip.
+
+    No dedup: the single-copy MAF has one row per species per block.
+    """
+    input:
+        maf=MAF,
+        tai=f"{MAF}.tai",
+        sort=f"{RES}/sort.txt",
+        contigs=f"{RES}/ref_contigs.tsv",
+    output:
+        taf=f"{RES}/sorted_taf/{{chrom}}.sorted.taf.gz",
+        tai=f"{RES}/sorted_taf/{{chrom}}.sorted.taf.gz.tai",
+    log:
+        f"{LOGS}/sorted_taf/{{chrom}}.log",
+    benchmark:
+        f"{RES}/benchmarks/sorted_taf/{{chrom}}.tsv"
+    params:
+        reference=REF,
+    shell:
+        r"""
+        (
+        set -euo pipefail
+        REFSEQ="{params.reference}.{wildcards.chrom}"
+        LEN=$(awk -F'\t' -v s="$REFSEQ" '$1==s {{print $2}}' {input.contigs})
+        if [ -z "$LEN" ]; then
+            echo "ERROR: reference contig $REFSEQ not found in {input.contigs}" >&2
+            exit 1
+        fi
+        echo "extracting $REFSEQ:0-$LEN" >&2
+        taffy view -i {input.maf} -r "$REFSEQ:0-$LEN" --logLevel info \
+            | taffy sort -n {input.sort} -p {input.sort} --logLevel info \
+            | taffy view -u -c -o {output.taf} --logLevel info
+        taffy index -i {output.taf} --logLevel info
+        ) &> {log}
+        """
+
+
+rule chrom_parquet:
+    """Encode a sorted TAF into an int8 parquet matrix (one Hive partition)."""
+    input:
+        taf=f"{RES}/sorted_taf/{{chrom}}.sorted.taf.gz",
+        sort=f"{RES}/sort.txt",
+    output:
+        parquet=f"{RES}/parquet/ref_contig={{chrom}}/part-0.parquet",
+    log:
+        f"{LOGS}/parquet/{{chrom}}.log",
+    benchmark:
+        f"{RES}/benchmarks/parquet/{{chrom}}.tsv"
+    params:
+        script=PARQUET_SCRIPT,
+        compression=PARQUET["compression"],
+        rows_per_group=PARQUET["rows_per_group"],
+        encoding=ENC_CODES,
+        unknown=ENC_UNKNOWN,
+        softmask_flag=ENC_SOFTMASK_FLAG,
+    shell:
+        "TQDM_DISABLE=1 uv run python {params.script} "
+        "--input {input.taf} --sort-file {input.sort} --output {output.parquet} "
+        "--compression {params.compression} --rows-per-group {params.rows_per_group} "
+        "--encoding '{params.encoding}' --unknown {params.unknown} {params.softmask_flag} "
+        "&> {log}"
+
+
+# --- Zarr v3 store -----------------------------------------------------------
+# A single store written with the safe parallel pattern: init the whole hierarchy
+# once, fan out one writer per chromosome group (disjoint chunks -> lock-free),
+# consolidate metadata once at the end. The store is not a Snakemake-tracked
+# output; ordering/safety is enforced via sentinel flag files under {RES}/flags/.
+# Rebuild = delete the store dir and {RES}/flags/zarr_*.
+
+
+rule zarr_init:
+    """Lay out the whole Zarr hierarchy (groups + empty seq/phyloP arrays + /species)."""
+    input:
+        sort=f"{RES}/sort.txt",
+        contigs=f"{RES}/ref_contigs.tsv",
+    output:
+        flag=touch(f"{RES}/flags/zarr_init.done"),
+    params:
+        script=ZARR_SCRIPT,
+        store=ZARR["store"],
+        reference=REF,
+        chromosomes=" ".join(CHROMS),
+        seq_chunk_bp=ZARR["seq_chunk_bp"],
+        seq_fill=ZARR["seq_fill"],
+    log:
+        f"{LOGS}/zarr/init.log",
+    shell:
+        "uv run python {params.script} init --store {params.store} "
+        "--sort-file {input.sort} --contigs {input.contigs} --reference {params.reference} "
+        "--chromosomes {params.chromosomes} "
+        "--seq-chunk-bp {params.seq_chunk_bp} --seq-fill {params.seq_fill} &> {log}"
+
+
+rule zarr_write_chrom:
+    """Fill one chromosome's seq (from the sorted TAF) and phyloP (from the bigWig)."""
+    input:
+        init=f"{RES}/flags/zarr_init.done",
+        taf=f"{RES}/sorted_taf/{{chrom}}.sorted.taf.gz",
+        bigwig=ZARR["phylop_bigwig"],
+    output:
+        flag=touch(f"{RES}/flags/zarr_{{chrom}}.done"),
+    params:
+        script=ZARR_SCRIPT,
+        store=ZARR["store"],
+        block_bp=ZARR["block_bp"],
+        encoding=ENC_CODES,
+        unknown=ENC_UNKNOWN,
+        softmask_flag=ENC_SOFTMASK_FLAG,
+    log:
+        f"{LOGS}/zarr/{{chrom}}.log",
+    benchmark:
+        f"{RES}/benchmarks/zarr/{{chrom}}.tsv"
+    shell:
+        "uv run python {params.script} write --store {params.store} "
+        "--chrom {wildcards.chrom} --taf {input.taf} --bigwig {input.bigwig} "
+        "--block-bp {params.block_bp} "
+        "--encoding '{params.encoding}' --unknown {params.unknown} {params.softmask_flag} "
+        "&> {log}"
+
+
+rule zarr_consolidate:
+    """Consolidate store metadata once, after every chromosome writer has finished."""
+    input:
+        expand(f"{RES}/flags/zarr_{{chrom}}.done", chrom=CHROMS),
+    output:
+        flag=touch(f"{RES}/flags/zarr_consolidated.done"),
+    params:
+        script=ZARR_SCRIPT,
+        store=ZARR["store"],
+    log:
+        f"{LOGS}/zarr/consolidate.log",
+    shell:
+        "uv run python {params.script} consolidate --store {params.store} &> {log}"

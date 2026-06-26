@@ -1,0 +1,27 @@
+# SLURM executor profile. Run with: uv run snakemake --profile profiles/slurm
+#
+# Each chromosome's sorted_taf / chrom_parquet / zarr_write_chrom job is submitted
+# as a separate SLURM task; the per-rule set-threads / set-resources below drive the
+# request. Rules not listed fall back to default-resources.
+executor: slurm
+jobs: 24
+default-resources:
+  mem_mb: 8000
+  runtime: 240
+set-threads:
+  sorted_taf: 4
+  chrom_parquet: 4
+  zarr_write_chrom: 4
+set-resources:
+  sorted_taf:
+    mem_mb: 16000
+    runtime: 12h
+  chrom_parquet:
+    mem_mb: 32000
+    runtime: 12h
+  zarr_write_chrom:
+    mem_mb: 16000
+    runtime: 12h
+latency-wait: 30
+rerun-incomplete: true
+printshellcmds: true

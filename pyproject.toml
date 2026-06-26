@@ -1,0 +1,23 @@
+[project]
+name = "vgp-maf-smk"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "ete4>=4.4.0",
+    "loguru>=0.7.3",
+    "numpy>=2.5.0",
+    "polars[all]>=1.42.0",
+    "pyarrow>=24.0.0",
+    "pybigtools>=0.3.0",
+    "snakemake>=9.23.1",
+    "snakemake-executor-plugin-slurm>=2.7.1",
+    "taffy>=0.0.3",
+    "tqdm>=4.68.3",
+    "zarr>=3.2.1",
+    "zarrs>=0.2.3",
+]
+
+[dependency-groups]
+dev = [
+    "marimo>=0.23.10",
+]

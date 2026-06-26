@@ -1,0 +1,72 @@
+# Configuration for the /data/projects/VGP 577-way MAF -> int8 parquet workflow.
+#
+# Input is a single, monolithic, bgzipped, .tai-indexed MAF (the single-copy
+# alignment, referenced on hg38), plus the guide tree from the same cactus run.
+
+# Monolithic indexed MAF (bgzip). A sibling "<maf>.tai" index must exist.
+maf: /data/projects/VGP/downstream_analyses/genome_alignments/cactus/577way/vgp-577way-v1-hg38.single.maf.gz
+
+# Guide tree (Newick) emitted from the same cactus alignment. Leaf names are the
+# cactus genome labels (GCA/GCF accessions) and match the MAF sequence-name prefixes.
+tree: /data/projects/VGP/downstream_analyses/genome_alignments/cactus/577way/vgp-577way-v1.nwk
+
+# Reference genome label: the part of a MAF sequence name before the contig, e.g.
+# the "GCA_000001405.15" in "GCA_000001405.15.chr1". Used to root the sort order
+# and to build per-chromosome region queries.
+reference_genome: GCA_000001405.15
+
+# hg38 reference contigs to materialise (each becomes one Hive partition).
+chromosomes:
+  - chr1
+  - chr2
+  - chr3
+  - chr4
+  - chr5
+  - chr6
+  - chr7
+  - chr8
+  - chr9
+  - chr10
+  - chr11
+  - chr12
+  - chr13
+  - chr14
+  - chr15
+  - chr16
+  - chr17
+  - chr18
+  - chr19
+  - chr20
+  - chr21
+  - chr22
+  - chrX
+
+results_dir: results
+
+# ASCII character -> uint8 code, shared by the parquet and Zarr encoders (the single
+# source of truth for the lookup table; see workflow/scripts/encoding.py).
+encoding:
+  unknown: 0
+  softmask_insensitive: true
+  codes:
+    "*": 0
+    A: 1
+    C: 2
+    G: 3
+    T: 4
+    N: 5
+    M: 6
+    "-": 7
+
+parquet:
+  compression: zstd
+  rows_per_group: 1048576
+
+zarr:
+  store: results/alignment.zarr
+  # Per-base phyloP conservation bigWig (hg38-referenced, UCSC chrom names).
+  phylop_bigwig: /data/projects/VGP/downstream_analyses/genome_alignments/cactus/577way/conservation/hg38/vgp-577way-v1-hg38.single.phyloP.bw
+  seq_chunk_bp: 262144 # chunk width along position axis: 256kbp -> ~2MB compressed,
+  seq_fill: 0 # uint8 fill for uncovered reference positions; must == encoding.unknown
+  block_bp: 262144 # streaming window for seq run-flush / phyloP read+write
+                   # (matched to seq_chunk_bp: caps writer buffer at ~151MB/worker)

@@ -1,0 +1,27 @@
+# Local execution profile. Run with: uv run snakemake --profile profiles/local
+#
+# Runs everything on this machine (no executor). `cores` caps total concurrency;
+# per-rule set-threads decides how many of those cores each job claims. mem_mb is
+# only enforced if you also pass `--resources mem_mb=<budget>`; runtime is ignored
+# locally but kept for parity with the SLURM profile.
+cores: 128
+default-resources:
+  mem_mb: 8000
+  runtime: 240
+set-threads:
+  sorted_taf: 4
+  chrom_parquet: 4
+  zarr_write_chrom: 4
+set-resources:
+  sorted_taf:
+    mem_mb: 16000
+    runtime: 12h
+  chrom_parquet:
+    mem_mb: 32000
+    runtime: 12h
+  zarr_write_chrom:
+    mem_mb: 16000
+    runtime: 12h
+latency-wait: 30
+rerun-incomplete: true
+printshellcmds: true

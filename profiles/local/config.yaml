@@ -1,27 +1,32 @@
 # Local execution profile. Run with: uv run snakemake --profile profiles/local
 #
-# Runs everything on this machine (no executor). `cores` caps total concurrency;
-# per-rule set-threads decides how many of those cores each job claims. mem_mb is
-# only enforced if you also pass `--resources mem_mb=<budget>`; runtime is ignored
-# locally but kept for parity with the SLURM profile.
+# Runs everything on this machine (no executor). `cores` caps total CPU concurrency;
+# per-rule set-threads decides how many of those cores each job claims. The `resources:
+# mem_mb` budget below is the total RAM Snakemake may schedule against, so concurrency
+# is bounded by memory too (sorted_taf peaks at ~27 GB/chrom, so 23 in flight would
+# otherwise need ~800 GB). runtime is ignored locally but kept for parity with SLURM.
 cores: 128
+resources:
+  mem_mb: 900000
 default-resources:
   mem_mb: 8000
   runtime: 240
+# Right-sized from the 23-chromosome benchmark run (results/benchmarks/); see the
+# SLURM profile for the per-rule rationale.
 set-threads:
-  sorted_taf: 4
-  chrom_parquet: 4
-  zarr_write_chrom: 4
+  sorted_taf: 2
+  chrom_parquet: 1
+  zarr_write_chrom: 1
 set-resources:
   sorted_taf:
-    mem_mb: 16000
+    mem_mb: 36000
     runtime: 12h
   chrom_parquet:
-    mem_mb: 32000
-    runtime: 12h
+    mem_mb: 6000
+    runtime: 4h
   zarr_write_chrom:
-    mem_mb: 16000
-    runtime: 12h
+    mem_mb: 4000
+    runtime: 4h
 latency-wait: 30
 rerun-incomplete: true
 printshellcmds: true
